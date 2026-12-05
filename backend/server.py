@@ -44,7 +44,7 @@ if not DB_NAME:
     DB_NAME = "ravensharp_bookcreator"
     _startup_warnings.append(f"DB_NAME was not set — defaulting to '{DB_NAME}'.")
 
-JWT_SECRET = os.environ.get("JWT_SECRET")
+JWT_SECRET = os.environ.get("JWT_SECRET") or os.environ.get("JWT_SECRET_KEY")
 if not JWT_SECRET:
     import secrets as _secrets
     JWT_SECRET = _secrets.token_hex(32)
