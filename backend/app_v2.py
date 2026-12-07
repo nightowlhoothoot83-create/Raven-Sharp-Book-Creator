@@ -197,6 +197,7 @@ async def create_video_handoff(book_id: str, user: dict = Depends(legacy.get_use
                 "page": i + 1,
                 "text": p.get("text", ""),
                 "image_url": p.get("image_url"),
+                "image_prompt": p.get("image_prompt"),
             }
             for i, p in enumerate(pages)
         ],

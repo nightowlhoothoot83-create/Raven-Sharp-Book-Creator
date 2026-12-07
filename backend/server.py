@@ -514,6 +514,7 @@ class GenerateImageIn(BaseModel):
 class BookPageIn(BaseModel):
     text: str = ""
     image_url: Optional[str] = None
+    image_prompt: Optional[str] = None
 
 class BookCreateIn(BaseModel):
     title: str
