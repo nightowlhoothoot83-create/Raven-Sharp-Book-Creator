@@ -11,10 +11,11 @@ const saved = {
     { text: 'Third page', image_url: 'https://art.example/three.png', image_prompt: null },
   ],
 };
-async function studio({ confirmDiscard = false, failUpdate = false } = {}) {
+async function studio({ confirmDiscard = false, failUpdate = false, bookBrand = saved.brand_profile_id, failImage = false, failUpload = false } = {}) {
   const html = process.env.BOOK_STUDIO_HTML || fs.readFileSync('studio-v2.html', 'utf8');
   const source = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
   const nodes = new Map(), calls = [], confirmations = [];
+  let remainingUploadFailures=Number(failUpload);
   const location = { href: 'https://books.raven-sharp.com/studio-v2.html', search: '', hash: '' };
   const node = id => {
     if (nodes.has(id)) return nodes.get(id);
@@ -38,15 +39,17 @@ async function studio({ confirmDiscard = false, failUpdate = false } = {}) {
     if (path === '/auth/me') return respond({ email: 'reader@example.test' });
     if (path === '/brand-profiles') return respond([{ id: 'new-brand', name: 'Current Brand' }]);
     if (path === '/books?summary=true') return respond([{ id: saved.id, title: saved.title }]);
-    if (path === '/books/'+saved.id && method === 'GET') return respond(saved);
+    if (path === '/books/'+saved.id && method === 'GET') return respond({...saved,brand_profile_id:bookBrand});
     if (path === '/books/'+saved.id && method === 'PUT') return failUpdate ? respond({ detail: 'write failed' }, 500) : respond(saved);
     if (path === '/books' && method === 'POST') return respond({ id: 'fresh-book' });
     if (path === '/generate/text') return respond({ text: JSON.stringify({ title: 'Generated', pages: [{ text: 'Fixture page', image_prompt: 'Keep the art simple' }] }) });
+    if (path === '/generate/image') return failImage ? respond({detail:'Rate limit reached'},429) : respond({imageB64:'Zml4dHVyZQ=='});
+    if (path === '/brand-profiles/new-brand/upload-asset') return remainingUploadFailures-- > 0 ? respond({detail:'Upload failed'},500) : respond({url:'https://art.example/replacement.png'});
     if (path.includes('video-handoff')) return respond({ target_url: 'https://content.raven-sharp.com/?book_handoff=fake' });
     assert.fail('Unexpected request: '+method+' '+path);
   };
   const context = vm.createContext({ URLSearchParams, location, fetch: request,
-    document: { getElementById: node }, confirm(message){ confirmations.push(message); return confirmDiscard; } });
+    document: { getElementById: node, querySelectorAll:()=>[] }, confirm(message){ confirmations.push(message); return confirmDiscard; } });
   vm.runInContext(source.replace(/\ninit\(\);\s*$/, '\nglobalThis.boot = init();'), context);
   await context.boot;
   return { context, calls, location, node, confirmations };
@@ -113,4 +116,62 @@ test('a failed update never sends the previously saved version', async () => {
   assert.deepEqual(t.calls.filter(r=>r.method!=='GET').map(r=>r.method), ['PUT']);
   assert.match(t.node('status').textContent,/write failed/);
   assert.match(t.location.href,/books\.raven-sharp\.com/);
+});
+
+test('drafting performs one text request and zero illustration or storage requests', async () => {
+  const t=await studio();
+  t.node('idea').value='Story idea';
+  t.node('make-images').checked=true;
+  await t.context.generateBook();
+  assert.deepEqual(t.calls.filter(r=>r.method==='POST').map(r=>r.path), ['/generate/text']);
+  assert.match(t.node('pages').innerHTML, /Generate Page Art/);
+});
+test('generating one selected page requests one image and one upload, without changing any text or other artwork', async () => {
+  const t=await studio({bookBrand:'new-brand'});
+  await openExisting(t);
+  await t.context.generatePageArt(0);
+  assert.deepEqual(t.calls.filter(r=>r.method==='POST').map(r=>r.path), ['/generate/image','/brand-profiles/new-brand/upload-asset']);
+  assert.equal(t.calls.find(r=>r.path==='/generate/image').body.prompt,'Use the reference shirt.');
+  assert.match(t.node('pages').innerHTML, /replacement.png/);
+  assert.match(t.node('pages').innerHTML, /First story page/);
+  assert.match(t.node('pages').innerHTML, /art.example\/three.png/);
+  assert.doesNotMatch(t.node('pages').innerHTML, /art.example\/one.png/);
+});
+test('reuse incurs zero API calls and does not change the selected page’s narration', async () => {
+  const t=await studio();
+  await openExisting(t);
+  const before=t.calls.length;
+  t.context.reusePageArt(1,'0');
+  assert.equal(t.calls.length,before);
+  const pages=t.node('pages').innerHTML;
+  assert.equal((pages.match(/art.example\/one.png/g)||[]).length,2);
+  assert.match(pages,/Page with no art/);
+});
+test('429 does not trigger automatic retries and existing art is retained', async () => {
+  const t=await studio({bookBrand:'new-brand',failImage:true});
+  await openExisting(t);
+  await t.context.generatePageArt(0);
+  assert.deepEqual(t.calls.filter(r=>r.method==='POST').map(r=>r.path), ['/generate/image']);
+  assert.match(t.node('pages').innerHTML, /art.example\/one.png/);
+  assert.match(t.node('status').textContent,/Rate limit reached/);
+});
+test('failed upload keeps the existing art and does not generate again', async () => {
+  const t=await studio({bookBrand:'new-brand',failUpload:true});
+  await openExisting(t);
+  await t.context.generatePageArt(0);
+  assert.deepEqual(t.calls.filter(r=>r.method==='POST').map(r=>r.path), ['/generate/image','/brand-profiles/new-brand/upload-asset']);
+  assert.match(t.node('pages').innerHTML, /art.example\/one.png/);
+  assert.match(t.node('status').textContent,/Upload failed/);
+});
+
+test('explicit upload retry reuses already generated bytes instead of spending another image request', async () => {
+  const t=await studio({bookBrand:'new-brand',failUpload:true});
+  await openExisting(t);
+  await t.context.generatePageArt(0);
+  assert.match(t.node('pages').innerHTML,/Retry Saving Page Art/);
+  await t.context.generatePageArt(0);
+  const writes=t.calls.filter(r=>r.method==='POST');
+  assert.deepEqual(writes.map(r=>r.path),['/generate/image','/brand-profiles/new-brand/upload-asset','/brand-profiles/new-brand/upload-asset']);
+  assert.equal(writes[1].body.image_base64,writes[2].body.image_base64);
+  assert.match(t.node('pages').innerHTML,/replacement.png/);
 });
