@@ -392,7 +392,7 @@ async def gemini_text(prompt: str) -> str:
         parts = d.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])
         return parts[0].get("text", "") if parts else ""
 
-async def call_runware_image(prompt: str, reference_image_b64: Optional[str] = None, reference_mime: str = "image/png") -> Optional[str]:
+async def call_runware_image(prompt: str, reference_image_b64: Optional[str] = None, reference_mime: str = "image/png", *, strict_errors: bool = False) -> Optional[str]:
     """Runware's referenceImages parameter uses models specifically tuned
     for character-consistent generation (e.g. ACE++), which tends to be
     more reliable than Gemini's general-purpose multimodal conditioning
@@ -412,6 +412,8 @@ async def call_runware_image(prompt: str, reference_image_b64: Optional[str] = N
                 headers={"Authorization": f"Bearer {RUNWARE_API_KEY}", "Content-Type": "application/json"},
                 json=[task])
             if res.status_code != 200:
+                if strict_errors and res.status_code == 429:
+                    raise HTTPException(429, "The illustration provider is rate limited. Wait before retrying this page.")
                 log.warning(f"Runware error {res.status_code}: {res.text[:300]}")
                 return None
             data = res.json()
@@ -421,20 +423,24 @@ async def call_runware_image(prompt: str, reference_image_b64: Optional[str] = N
                 return None
             img_res = await c.get(image_url)
             return base64.b64encode(img_res.content).decode() if img_res.is_success else None
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning(f"Runware call failed: {e}")
         return None
 
 
-async def gemini_image(prompt: str, reference_image_b64: Optional[str] = None, reference_mime: str = "image/png") -> Optional[str]:
+async def gemini_image(prompt: str, reference_image_b64: Optional[str] = None, reference_mime: str = "image/png", *, single_attempt: bool = False) -> Optional[str]:
     """Returns base64 image data, or None if generation failed entirely.
     Tries Runware first (real character-consistency support) when a
     reference image is supplied and Runware is configured, then falls back
     to Gemini's own multimodal conditioning, then Imagen 4 text-only."""
     if reference_image_b64 and RUNWARE_API_KEY:
-        runware_result = await call_runware_image(prompt, reference_image_b64, reference_mime)
+        runware_result = await call_runware_image(prompt, reference_image_b64, reference_mime, strict_errors=single_attempt)
         if runware_result:
             return runware_result
+        if single_attempt:
+            raise HTTPException(502, "The illustration provider did not complete this page. Wait before retrying.")
         log.info("Runware unavailable/failed, falling back to Gemini")
 
     if not GEMINI_API_KEY:
@@ -454,6 +460,10 @@ async def gemini_image(prompt: str, reference_image_b64: Optional[str] = None, r
                     return p["inlineData"]["data"]
         else:
             log.warning("gemini-3.1-flash-image failed: %s", r.text[:300])
+
+        if single_attempt:
+            status = 429 if r.status_code == 429 else 502
+            raise HTTPException(status, "The illustration provider did not complete this page. Wait before retrying.")
 
         # Fallback to Imagen 4 (text-only, no reference-image conditioning)
         imagen_url = f"https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key={GEMINI_API_KEY}"
@@ -526,6 +536,7 @@ class BookCreateIn(BaseModel):
     isbn: Optional[str] = None               # optional — most self-published KDP books don't need one
 
 class BookUpdateIn(BaseModel):
+    expected_updated_at: Optional[str] = None
     title: Optional[str] = None
     output_format: Optional[str] = None
     pages: Optional[List[BookPageIn]] = None
@@ -882,6 +893,7 @@ async def generate_image_endpoint(payload: GenerateImageIn, user: dict = Depends
 # ── Books ──────────────────────────────────────────────────────────────────────
 @api.post("/books")
 async def create_book(payload: BookCreateIn, user: dict = Depends(get_user)):
+    _check_generation_allowed(user)
     if payload.output_format not in OUTPUT_PRESETS:
         raise HTTPException(400, f"Unknown output_format. Choose one of: {list(OUTPUT_PRESETS.keys())}")
     limits = TIERS.get(user.get("tier", "free"), TIERS["free"])
@@ -902,28 +914,37 @@ async def create_book(payload: BookCreateIn, user: dict = Depends(get_user)):
 
 @api.get("/books")
 async def list_books(summary: bool = False, user: dict = Depends(get_user)):
-    projection = {"_id": 0, "id": 1, "title": 1} if summary else {"_id": 0}
+    projection = {"_id": 0, "id": 1, "title": 1} if summary else {"_id": 0, "illustration_lock": 0}
     return await db.books.find({"user_id": user["id"]}, projection).sort("updated_at", -1).to_list(500)
 
 @api.get("/books/{book_id}")
 async def get_book(book_id: str, user: dict = Depends(get_user)):
-    book = await db.books.find_one({"id": book_id, "user_id": user["id"]}, {"_id": 0})
+    book = await db.books.find_one({"id": book_id, "user_id": user["id"]}, {"_id": 0, "illustration_lock": 0})
     if not book:
         raise HTTPException(404, "Book not found")
     return book
 
 @api.put("/books/{book_id}")
 async def update_book(book_id: str, payload: BookUpdateIn, user: dict = Depends(get_user)):
-    updates = {k: v for k, v in payload.dict(exclude_unset=True).items() if v is not None}
+    updates = {k: v for k, v in payload.dict(exclude_unset=True, exclude={"expected_updated_at"}).items() if v is not None}
     if "output_format" in updates and updates["output_format"] not in OUTPUT_PRESETS:
         raise HTTPException(400, f"Unknown output_format. Choose one of: {list(OUTPUT_PRESETS.keys())}")
     if "pages" in updates:
         updates["pages"] = [p if isinstance(p, dict) else p.dict() for p in updates["pages"]]
     updates["updated_at"] = datetime.now(timezone.utc).isoformat()
-    result = await db.books.update_one({"id": book_id, "user_id": user["id"]}, {"$set": updates})
+    owner_query = {"id": book_id, "user_id": user["id"]}
+    query = {**owner_query, "$or": [
+        {"illustration_lock": {"$exists": False}},
+        {"illustration_lock.expires_at": {"$lte": datetime.now(timezone.utc)}},
+    ]}
+    if payload.expected_updated_at is not None:
+        query["updated_at"] = payload.expected_updated_at
+    result = await db.books.update_one(query, {"$set": updates})
     if result.matched_count == 0:
+        if await db.books.find_one(owner_query, {"_id": 1}):
+            raise HTTPException(409, "This book changed or an illustration is in progress. Reopen it before saving.")
         raise HTTPException(404, "Book not found")
-    return await db.books.find_one({"id": book_id}, {"_id": 0})
+    return await db.books.find_one(owner_query, {"_id": 0, "illustration_lock": 0})
 
 @api.delete("/books/{book_id}")
 async def delete_book(book_id: str, user: dict = Depends(get_user)):
