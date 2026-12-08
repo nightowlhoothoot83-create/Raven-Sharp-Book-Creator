@@ -514,6 +514,7 @@ class GenerateImageIn(BaseModel):
 class BookPageIn(BaseModel):
     text: str = ""
     image_url: Optional[str] = None
+    image_prompt: Optional[str] = None
 
 class BookCreateIn(BaseModel):
     title: str
@@ -900,8 +901,9 @@ async def create_book(payload: BookCreateIn, user: dict = Depends(get_user)):
     return book
 
 @api.get("/books")
-async def list_books(user: dict = Depends(get_user)):
-    return await db.books.find({"user_id": user["id"]}, {"_id": 0}).sort("updated_at", -1).to_list(500)
+async def list_books(summary: bool = False, user: dict = Depends(get_user)):
+    projection = {"_id": 0, "id": 1, "title": 1} if summary else {"_id": 0}
+    return await db.books.find({"user_id": user["id"]}, projection).sort("updated_at", -1).to_list(500)
 
 @api.get("/books/{book_id}")
 async def get_book(book_id: str, user: dict = Depends(get_user)):
