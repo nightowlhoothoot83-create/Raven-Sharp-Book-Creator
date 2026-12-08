@@ -11,11 +11,13 @@ const saved = {
     { text: 'Third page', image_url: 'https://art.example/three.png', image_prompt: null },
   ],
 };
-async function studio({ confirmDiscard = false, failUpdate = false, bookBrand = saved.brand_profile_id, failImage = false, failUpload = false } = {}) {
+async function studio({ confirmDiscard = false, failUpdate = false, failArtPage = 0, illustrationFixture = false } = {}) {
   const html = process.env.BOOK_STUDIO_HTML || fs.readFileSync('studio-v2.html', 'utf8');
   const source = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
   const nodes = new Map(), calls = [], confirmations = [];
-  let remainingUploadFailures=Number(failUpload);
+  let record=JSON.parse(JSON.stringify({...saved,updated_at:'rev-1'})), revision=1;
+  if(illustrationFixture)record.pages=[{text:'Scene 1',image_prompt:'Draw red kite'},{text:'Scene 2',image_prompt:'Draw blue cart'},{text:'Scene 3',image_prompt:'Draw pink bag'}];
+  let failurePending=failArtPage;
   const location = { href: 'https://books.raven-sharp.com/studio-v2.html', search: '', hash: '' };
   const node = id => {
     if (nodes.has(id)) return nodes.get(id);
@@ -39,12 +41,26 @@ async function studio({ confirmDiscard = false, failUpdate = false, bookBrand = 
     if (path === '/auth/me') return respond({ email: 'reader@example.test' });
     if (path === '/brand-profiles') return respond([{ id: 'new-brand', name: 'Current Brand' }]);
     if (path === '/books?summary=true') return respond([{ id: saved.id, title: saved.title }]);
-    if (path === '/books/'+saved.id && method === 'GET') return respond({...saved,brand_profile_id:bookBrand});
-    if (path === '/books/'+saved.id && method === 'PUT') return failUpdate ? respond({ detail: 'write failed' }, 500) : respond(saved);
-    if (path === '/books' && method === 'POST') return respond({ id: 'fresh-book' });
+    if (path === '/books/'+saved.id && method === 'GET') return respond(JSON.parse(JSON.stringify(record)));
+    if (path === '/books/'+saved.id && method === 'PUT') {
+      if(failUpdate)return respond({detail:'write failed'},500);
+      if(body.expected_updated_at!==record.updated_at)return respond({detail:'stale revision'},409);
+      record={...record,title:body.title,pages:body.pages,updated_at:'rev-'+(++revision)};
+      return respond(record);
+    }
+    if (path === '/books' && method === 'POST') return respond({ id: 'fresh-book', updated_at:'new-rev' });
     if (path === '/generate/text') return respond({ text: JSON.stringify({ title: 'Generated', pages: [{ text: 'Fixture page', image_prompt: 'Keep the art simple' }] }) });
-    if (path === '/generate/image') return failImage ? respond({detail:'Rate limit reached'},429) : respond({imageB64:'Zml4dHVyZQ=='});
-    if (path === '/brand-profiles/new-brand/upload-asset') return remainingUploadFailures-- > 0 ? respond({detail:'Upload failed'},500) : respond({url:'https://art.example/replacement.png'});
+    const hit=path.match(/^\/v2\/books\/existing-book\/pages\/(\d+)\/illustrate$/);
+    if(hit){
+      const number=Number(hit[1]);
+      if(body.expected_updated_at!==record.updated_at)return respond({detail:'stale revision'},409);
+      if(number===failurePending){failurePending=0;return respond({detail:'Rate limit reached'},429);}
+      const page=record.pages[number-1];
+      assert.ok(!page.image_url,'completed page was requested again');
+      page.image_url='https://art.example/page-'+number+'.png';
+      record.updated_at='rev-'+(++revision);
+      return respond({page:number,image_url:page.image_url,updated_at:record.updated_at});
+    }
     if (path.includes('video-handoff')) return respond({ target_url: 'https://content.raven-sharp.com/?book_handoff=fake' });
     assert.fail('Unexpected request: '+method+' '+path);
   };
@@ -82,7 +98,7 @@ test('edition saves latest ordered pages to the existing ID without changing its
   await t.context.sendToVideo();
   const writes=t.calls.filter(r=>r.method!=='GET');
   assert.deepEqual(writes.map(r=>[r.method,r.path]), [['PUT','/books/'+saved.id],['POST','/v2/books/'+saved.id+'/video-handoff']]);
-  assert.deepEqual(writes[0].body,{title:'New title',pages:[
+  assert.deepEqual(writes[0].body,{title:'New title',expected_updated_at:'rev-1',pages:[
     {...saved.pages[0],text:'Updated narration'},
     {text:'Page with no art',image_url:null,image_prompt:null},
     saved.pages[2],
@@ -118,60 +134,43 @@ test('a failed update never sends the previously saved version', async () => {
   assert.match(t.location.href,/books\.raven-sharp\.com/);
 });
 
-test('drafting performs one text request and zero illustration or storage requests', async () => {
+test('story drafting only requests text, and does not spend illustration calls before review', async () => {
   const t=await studio();
   t.node('idea').value='Story idea';
-  t.node('make-images').checked=true;
   await t.context.generateBook();
   assert.deepEqual(t.calls.filter(r=>r.method==='POST').map(r=>r.path), ['/generate/text']);
-  assert.match(t.node('pages').innerHTML, /Generate Page Art/);
 });
-test('generating one selected page requests one image and one upload, without changing any text or other artwork', async () => {
-  const t=await studio({bookBrand:'new-brand'});
+test('approved books draw and checkpoint each missing page once in order; duplicate run is ignored', async () => {
+  const t=await studio({illustrationFixture:true,confirmDiscard:true});
   await openExisting(t);
-  await t.context.generatePageArt(0);
-  assert.deepEqual(t.calls.filter(r=>r.method==='POST').map(r=>r.path), ['/generate/image','/brand-profiles/new-brand/upload-asset']);
-  assert.equal(t.calls.find(r=>r.path==='/generate/image').body.prompt,'Use the reference shirt.');
-  assert.match(t.node('pages').innerHTML, /replacement.png/);
-  assert.match(t.node('pages').innerHTML, /First story page/);
-  assert.match(t.node('pages').innerHTML, /art.example\/three.png/);
-  assert.doesNotMatch(t.node('pages').innerHTML, /art.example\/one.png/);
+  await Promise.all([t.context.illustrateMissingPages(),t.context.illustrateMissingPages()]);
+  await t.context.illustrateMissingPages();
+  const writes=t.calls.filter(r=>r.method!=='GET');
+  assert.deepEqual(writes.map(r=>r.path),[1,2,3].map(i=>'/v2/books/existing-book/pages/'+i+'/illustrate'));
+  assert.deepEqual(writes.map(r=>r.body.expected_updated_at), ['rev-1','rev-2','rev-3']);
+  assert.match(t.node('pages').innerHTML,/Scene 1/);
+  assert.match(t.node('pages').innerHTML,/Scene 3/);
+  assert.match(t.node('pages').innerHTML,/page-3.png/);
 });
-test('reuse incurs zero API calls and does not change the selected page’s narration', async () => {
-  const t=await studio();
+test('429 stops the batch without automatic retries; reopen resumes at the failed page only', async () => {
+  const t=await studio({illustrationFixture:true,confirmDiscard:true,failArtPage:2});
   await openExisting(t);
-  const before=t.calls.length;
-  t.context.reusePageArt(1,'0');
-  assert.equal(t.calls.length,before);
+  await t.context.illustrateMissingPages();
+  assert.match(t.node('status').textContent,/1 page saved this run. Rate limit reached/);
+  assert.match(t.node('pages').innerHTML,/page-1.png/);
+  assert.doesNotMatch(t.node('pages').innerHTML,/page-3.png/);
+  await openExisting(t);
+  await t.context.illustrateMissingPages();
+  const artCalls=t.calls.filter(r=>r.method==='POST').map(r=>r.path);
+  assert.deepEqual(artCalls,[1,2,2,3].map(i=>'/v2/books/existing-book/pages/'+i+'/illustrate'));
   const pages=t.node('pages').innerHTML;
-  assert.equal((pages.match(/art.example\/one.png/g)||[]).length,2);
-  assert.match(pages,/Page with no art/);
+  assert.match(pages,/page-1.png/);
+  assert.match(pages,/page-2.png/);
+  assert.match(pages,/page-3.png/);
 });
-test('429 does not trigger automatic retries and existing art is retained', async () => {
-  const t=await studio({bookBrand:'new-brand',failImage:true});
+test('declining approval sends no illustration request', async () => {
+  const t=await studio({illustrationFixture:true});
   await openExisting(t);
-  await t.context.generatePageArt(0);
-  assert.deepEqual(t.calls.filter(r=>r.method==='POST').map(r=>r.path), ['/generate/image']);
-  assert.match(t.node('pages').innerHTML, /art.example\/one.png/);
-  assert.match(t.node('status').textContent,/Rate limit reached/);
-});
-test('failed upload keeps the existing art and does not generate again', async () => {
-  const t=await studio({bookBrand:'new-brand',failUpload:true});
-  await openExisting(t);
-  await t.context.generatePageArt(0);
-  assert.deepEqual(t.calls.filter(r=>r.method==='POST').map(r=>r.path), ['/generate/image','/brand-profiles/new-brand/upload-asset']);
-  assert.match(t.node('pages').innerHTML, /art.example\/one.png/);
-  assert.match(t.node('status').textContent,/Upload failed/);
-});
-
-test('explicit upload retry reuses already generated bytes instead of spending another image request', async () => {
-  const t=await studio({bookBrand:'new-brand',failUpload:true});
-  await openExisting(t);
-  await t.context.generatePageArt(0);
-  assert.match(t.node('pages').innerHTML,/Retry Saving Page Art/);
-  await t.context.generatePageArt(0);
-  const writes=t.calls.filter(r=>r.method==='POST');
-  assert.deepEqual(writes.map(r=>r.path),['/generate/image','/brand-profiles/new-brand/upload-asset','/brand-profiles/new-brand/upload-asset']);
-  assert.equal(writes[1].body.image_base64,writes[2].body.image_base64);
-  assert.match(t.node('pages').innerHTML,/replacement.png/);
+  await t.context.illustrateMissingPages();
+  assert.equal(t.calls.filter(r=>r.method==='POST').length,0);
 });

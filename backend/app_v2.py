@@ -16,7 +16,9 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+
+import httpx
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -238,6 +240,96 @@ async def redeem_video_handoff(token: str):
     if not handoff:
         raise HTTPException(410, "Handoff is invalid, expired, or already used")
     return handoff["bundle"]
+
+
+class IllustratePageIn(BaseModel):
+    expected_updated_at: str
+
+
+@v2.post("/books/{book_id}/pages/{page_number}/illustrate")
+async def illustrate_book_page(book_id: str, page_number: int, payload: IllustratePageIn, user: dict = Depends(legacy.get_user)):
+    """Generate only one missing page and checkpoint it before returning."""
+    owner = {"id": book_id, "user_id": user["id"]}
+    book = await legacy.db.books.find_one(owner, {"_id": 0})
+    pages = (book or {}).get("pages") or []
+    if not book or not 1 <= page_number <= len(pages):
+        raise HTTPException(404, "Book or page not found")
+    index = page_number - 1
+    page = pages[index]
+    if book.get("updated_at") != payload.expected_updated_at:
+        raise HTTPException(409, "This book changed. Reopen it before continuing.")
+    if page.get("image_url"):
+        return {"page": page_number, "image_url": page["image_url"], "updated_at": book["updated_at"], "already_done": True}
+    prompt = (page.get("image_prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(400, "This page needs an illustration prompt.")
+    profile_id = book.get("brand_profile_id")
+    if not profile_id:
+        raise HTTPException(400, "This book has no saved brand profile.")
+    profile = await legacy.db.brand_profiles.find_one({"id": profile_id, "user_id": user["id"]}, {"_id": 0})
+    if not profile:
+        raise HTTPException(400, "This book’s saved brand profile is unavailable.")
+    # This saved book has already used a book slot. The monthly book limit
+    # must not prevent an owner from finishing its allowed pages.
+    limits = legacy.TIERS.get(user.get("tier", "free"), legacy.TIERS["free"])
+    if len(pages) > limits["pages_per_book"]:
+        raise HTTPException(403, "This book has more pages than your current plan allows.")
+    token = secrets.token_urlsafe(24)
+    now = datetime.now(timezone.utc)
+    query = {**owner, "updated_at": book["updated_at"], f"pages.{index}.image_url": {"$in": [None, ""]}, "$or": [
+        {"illustration_lock": {"$exists": False}},
+        {"illustration_lock.expires_at": {"$lte": now}},
+    ]}
+    claim = await legacy.db.books.update_one(query, {"$set": {"illustration_lock": {"token": token, "expires_at": now + timedelta(minutes=10)}}})
+    if not claim.modified_count:
+        raise HTTPException(409, "An illustration is already in progress, or the book changed. Reopen it before continuing.")
+    claim_owner = {**owner, "illustration_lock.token": token}
+    needs_unlock = True
+    try:
+        context = await legacy._resolve_brand_context(profile_id, user["id"])
+        full_prompt = f"{context}\n\n{prompt}" if context else prompt
+        ref = next((c.get("image_url") for c in (profile.get("characters") or []) if c.get("image_url")), None)
+        ref_b64, ref_mime = None, "image/png"
+        if ref:
+            public_url = os.environ.get("R2_PUBLIC_URL") or f"{legacy.R2_ENDPOINT}/{legacy.R2_BUCKET}"
+            base, source = urlsplit(public_url), urlsplit(ref)
+            if not base.hostname or source.scheme != "https" or source.netloc != base.netloc or not source.path.startswith(base.path.rstrip("/") + "/"):
+                raise HTTPException(400, "Re-upload the saved character reference through the Book Creator before illustrating.")
+            async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+                response = await client.get(ref)
+            if not response.is_success or not response.content:
+                raise HTTPException(502, "Could not load the saved character reference. Artwork was not generated.")
+            ref_mime = response.headers.get("content-type", "image/png").split(";")[0]
+            if ref_mime not in {"image/png", "image/jpeg", "image/webp"}:
+                raise HTTPException(400, "The saved character reference must be a PNG, JPEG or WebP.")
+            ref_b64 = base64.b64encode(response.content).decode()
+        image_b64 = await legacy.gemini_image(full_prompt, ref_b64, ref_mime, single_attempt=True)
+        if not image_b64:
+            raise HTTPException(502, "The illustration provider returned no artwork for this page.")
+        image = base64.b64decode(image_b64, validate=True)
+        if image.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime, extension = "image/png", "png"
+        elif image.startswith(b"\xff\xd8"):
+            mime, extension = "image/jpeg", "jpg"
+        elif image.startswith(b"RIFF") and image[8:12] == b"WEBP":
+            mime, extension = "image/webp", "webp"
+        else:
+            raise HTTPException(502, "The illustration provider returned an unsupported image format.")
+        image_url = await legacy.upload_to_r2(image, f"book-creator-assets/{user['id']}", f"{book_id}-page-{page_number}.{extension}", mime)
+        if not image_url:
+            raise HTTPException(502, "Could not store this page’s artwork. No later pages were attempted.")
+        updated_at = datetime.now(timezone.utc).isoformat()
+        completed = await legacy.db.books.update_one(claim_owner, {
+            "$set": {f"pages.{index}.image_url": image_url, "updated_at": updated_at},
+            "$unset": {"illustration_lock": ""},
+        })
+        if not completed.modified_count:
+            raise HTTPException(409, "This page could not be checkpointed. Reopen the book before continuing.")
+        needs_unlock = False
+        return {"page": page_number, "image_url": image_url, "updated_at": updated_at, "already_done": False}
+    finally:
+        if needs_unlock:
+            await legacy.db.books.update_one(claim_owner, {"$unset": {"illustration_lock": ""}})
 
 
 @v2.get("/capabilities")
