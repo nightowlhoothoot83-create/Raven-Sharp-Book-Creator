@@ -29,8 +29,9 @@ h1,h2,h3,h4{font-family:'Cabinet Grotesk','Outfit',system-ui,sans-serif}@media(m
 <div class="notice">Reference images are used as visual anchors. The written brand bible controls voice, audience, canon, colours and do/don't rules.</div></section>
 </aside>
 <section>
+<div class="card"><h2>Saved books</h2><label class="label" for="saved-book-select">Choose a book to reopen</label><select id="saved-book-select" onchange="updateBookControls()" disabled><option value="">Loading saved books…</option></select><button class="btn secondary" id="open-book-btn" style="margin-top:8px" onclick="openSavedBook()" disabled>Open Book</button><button class="btn secondary" id="refresh-books-btn" style="margin-top:8px" onclick="loadSavedBooks()" disabled>Refresh</button><div class="status" id="saved-book-status" role="status" aria-live="polite"></div></div>
 <div class="card"><h2>2. Create the book</h2><div class="row"><div style="flex:1"><label class="label">Reader / age</label><input id="audience" placeholder="e.g. ages 4–7"></div><div style="width:140px"><label class="label">Pages</label><input id="page-count" type="number" min="4" max="30" value="12"></div></div><label class="label">Book idea</label><textarea id="idea" placeholder="Describe the story, learning goal, theme or book concept. The selected brand bible and reference images will be applied automatically."></textarea><label style="display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;margin:10px 0"><input id="make-images" type="checkbox" checked style="width:auto"> Generate illustrations now</label><button class="btn" id="generate-btn" onclick="generateBook()">Generate Brand-Aligned Book</button><div class="progress"><i id="bar"></i></div><div class="status" id="status"></div></div>
-<div class="card hidden" id="book-card"><div class="row" style="align-items:center"><div style="flex:1"><label class="label">Book title</label><input id="book-title" maxlength="60"></div><button class="btn secondary" onclick="saveBook()">Save Book</button><button class="btn" onclick="sendToVideo()">Send to Video Creator →</button></div><div class="pages" id="pages"></div></div>
+<div class="card hidden" id="book-card"><div class="row" style="align-items:center"><div style="flex:1"><label class="label">Book title</label><input id="book-title" maxlength="60"></div><button class="btn secondary" id="save-book-btn" onclick="saveBook()">Save Book</button><button class="btn" id="send-book-btn" onclick="sendToVideo()">Send to Video Creator →</button></div><div class="pages" id="pages"></div></div>
 </section>
 </div>
 </main>
@@ -40,6 +41,7 @@ const API='https://books.raven-sharp.com/api';
 const requestedTier=new URLSearchParams(location.search).get('tier');
 let authMode=location.hash==='#register'?'register':'login';
 let user=null,profiles=[],selectedProfile=null,draft=null,savedBookId=null,refBusy=false;
+let bookBusy=false,booksLoading=false,generatingBook=false,lastSavedDraft=null;
 const $=id=>document.getElementById(id);
 async function api(path,opts={}){const r=await fetch(API+path,{credentials:'include',...opts,headers:{'Content-Type':'application/json',...(opts.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||d.message||('Request failed '+r.status));return d}
 function status(t,p){$('status').textContent=t||'';if(p!=null)$('bar').style.width=p+'%'}
@@ -65,7 +67,7 @@ function cleanTitle(raw){
   return s.slice(0,60)||'Untitled Book';
 }
 
-async function init(){try{user=await api('/auth/me');$('user-pill').textContent=user.email;$('studio').classList.remove('hidden');await loadProfiles();await maybeCheckout()}catch(e){$('user-pill').textContent='Sign in required';$('login-card').classList.remove('hidden');renderAuth()}}
+async function init(){try{user=await api('/auth/me');$('user-pill').textContent=user.email;$('studio').classList.remove('hidden');await loadProfiles();await loadSavedBooks();await maybeCheckout()}catch(e){$('user-pill').textContent='Sign in required';$('login-card').classList.remove('hidden');renderAuth()}}
 function renderAuth(){$('auth-heading').textContent=authMode==='register'?'Create your account':'Sign in';$('auth-button').textContent=authMode==='register'?'Create Account':'Sign In';$('auth-toggle').textContent=authMode==='register'?'Already registered? Sign in':'Create an account';$('name-row').classList.toggle('hidden',authMode!=='register');$('password').autocomplete=authMode==='register'?'new-password':'current-password'}
 function toggleAuth(){authMode=authMode==='register'?'login':'register';renderAuth()}
 async function submitAuth(){try{const path=authMode==='register'?'/auth/register':'/auth/login';await api(path,{method:'POST',body:JSON.stringify({name:$('name').value,email:$('email').value,password:$('password').value})});location.reload()}catch(e){$('login-status').textContent=e.message}}
@@ -78,11 +80,98 @@ async function uploadBible(){try{if(!selectedProfile)throw new Error('Choose a b
 async function uploadReference(){if(refBusy)return;refBusy=true;$('ref-upload-btn').disabled=true;try{if(!selectedProfile)throw new Error('Choose a brand first');const profileId=selectedProfile.id;const f=$('ref-file').files[0];if(!f)throw new Error('Choose an image');const up=await api('/brand-profiles/'+profileId+'/upload-asset',{method:'POST',body:JSON.stringify({image_base64:await b64(f),mime:f.type||'image/png',filename:f.name})});const fresh=await api('/brand-profiles/'+profileId);const chars=[...(fresh.characters||[]),{name:$('ref-name').value||f.name,description:$('ref-desc').value||'Uploaded visual reference. Preserve appearance and style.',image_url:up.url}];await api('/brand-profiles/'+profileId,{method:'PUT',body:JSON.stringify({name:fresh.name,brand_bible:fresh.brand_bible||'',primary_color:fresh.primary_color,secondary_color:fresh.secondary_color,logo_url:fresh.logo_url,characters:chars})});await loadProfiles(profileId)}catch(e){alert(e.message)}finally{refBusy=false;$('ref-upload-btn').disabled=false}}
 function renderRefs(){const refs=selectedProfile?.characters||[];$('refs').innerHTML=refs.filter(x=>x.image_url).map(x=>`<div class="ref"><img src="${esc(x.image_url)}" alt=""><small>${esc(x.name)}</small></div>`).join('')}
 
-async function generateBook(){if(!selectedProfile)return status('Choose a brand profile first.',0);const idea=$('idea').value.trim(),aud=$('audience').value.trim(),count=Math.max(4,Math.min(30,Number($('page-count').value)||12));if(!idea)return status('Enter a book idea.',0);$('generate-btn').disabled=true;$('book-card').classList.add('hidden');savedBookId=null;try{status('Writing story from the selected brand bible…',15);const prompt=`Create a complete illustrated children's book plan. Reader: ${aud||'general children'}. Concept: ${idea}. Exactly ${count} interior pages. The saved brand profile is authoritative. Do not invent changes that contradict its brand bible or established character descriptions. Return STRICT JSON ONLY: {"title":"clean title only","pages":[{"text":"page narration/text","image_prompt":"illustration prompt describing only this page while preserving established characters and visual style"}]}. Do not use markdown.`;const r=await api('/generate/text',{method:'POST',body:JSON.stringify({prompt,brand_profile_id:selectedProfile.id})});const plan=cleanJSON(r.text);draft={title:cleanTitle(plan.title),pages:(plan.pages||[]).slice(0,count).map(p=>({text:p.text||'',image_prompt:p.image_prompt||'',image_url:null}))};$('book-title').value=draft.title;renderPages();$('book-card').classList.remove('hidden');if($('make-images').checked){const ref=(selectedProfile.characters||[]).find(x=>x.image_url)?.image_url||null;for(let i=0;i<draft.pages.length;i++){status(`Illustrating page ${i+1}/${draft.pages.length}…`,25+Math.round(i/draft.pages.length*55));const im=await api('/generate/image',{method:'POST',body:JSON.stringify({prompt:draft.pages[i].image_prompt,brand_profile_id:selectedProfile.id,character_ref_url:ref})});if(im.imageB64){const up=await api('/brand-profiles/'+selectedProfile.id+'/upload-asset',{method:'POST',body:JSON.stringify({image_base64:im.imageB64,mime:'image/png',filename:`book-${Date.now()}-page-${i+1}.png`})});draft.pages[i].image_url=up.url;updatePageImage(i,up.url)}}}status('Book draft ready. Review text/images, then save or send to Video Creator.',90)}catch(e){status('Generation failed: '+e.message,0)}finally{$('generate-btn').disabled=false}}
+async function generateBook(){if(bookBusy||generatingBook)return;if(!selectedProfile)return status('Choose a brand profile first.',0);const idea=$('idea').value.trim(),aud=$('audience').value.trim(),count=Math.max(4,Math.min(30,Number($('page-count').value)||12));if(!idea)return status('Enter a book idea.',0);if(!allowDiscardDraft())return;generatingBook=true;updateBookControls();$('book-card').classList.add('hidden');savedBookId=null;draft=null;lastSavedDraft=null;try{status('Writing story from the selected brand bible…',15);const prompt=`Create a complete illustrated children's book plan. Reader: ${aud||'general children'}. Concept: ${idea}. Exactly ${count} interior pages. The saved brand profile is authoritative. Do not invent changes that contradict its brand bible or established character descriptions. Return STRICT JSON ONLY: {"title":"clean title only","pages":[{"text":"page narration/text","image_prompt":"illustration prompt describing only this page while preserving established characters and visual style"}]}. Do not use markdown.`;const r=await api('/generate/text',{method:'POST',body:JSON.stringify({prompt,brand_profile_id:selectedProfile.id})});const plan=cleanJSON(r.text);draft={title:cleanTitle(plan.title),pages:(plan.pages||[]).slice(0,count).map(p=>({text:p.text||'',image_prompt:p.image_prompt||'',image_url:null}))};$('book-title').value=draft.title;renderPages();$('book-card').classList.remove('hidden');if($('make-images').checked){const ref=(selectedProfile.characters||[]).find(x=>x.image_url)?.image_url||null;for(let i=0;i<draft.pages.length;i++){status(`Illustrating page ${i+1}/${draft.pages.length}…`,25+Math.round(i/draft.pages.length*55));const im=await api('/generate/image',{method:'POST',body:JSON.stringify({prompt:draft.pages[i].image_prompt,brand_profile_id:selectedProfile.id,character_ref_url:ref})});if(im.imageB64){const up=await api('/brand-profiles/'+selectedProfile.id+'/upload-asset',{method:'POST',body:JSON.stringify({image_base64:im.imageB64,mime:'image/png',filename:`book-${Date.now()}-page-${i+1}.png`})});draft.pages[i].image_url=up.url;updatePageImage(i,up.url)}}}status('Book draft ready. Review text/images, then save or send to Video Creator.',90)}catch(e){status('Generation failed: '+e.message,0)}finally{generatingBook=false;updateBookControls()}}
 function updatePageImage(i,url){const slot=$('slot-'+i);if(!slot)return;const img=document.createElement('img');img.src=url;img.alt='Page '+(i+1);slot.replaceChildren(img)}
 function renderPages(){$('pages').innerHTML=(draft?.pages||[]).map((p,i)=>`<div class="page"><div id="slot-${i}">${p.image_url?`<img src="${esc(p.image_url)}" alt="Page ${i+1}">`:'<div style="height:150px;border:1px dashed var(--line);border-radius:12px;display:grid;place-items:center;color:var(--muted)">No image</div>'}</div><div><b>Page ${i+1}</b><textarea oninput="draft.pages[${i}].text=this.value">${esc(p.text)}</textarea><details><summary style="color:var(--muted);font-size:12px;cursor:pointer">Illustration prompt</summary><textarea oninput="draft.pages[${i}].image_prompt=this.value">${esc(p.image_prompt)}</textarea></details></div></div>`).join('')}
-async function saveBook(){try{if(!draft)throw new Error('Generate a book first');draft.title=cleanTitle($('book-title').value);$('book-title').value=draft.title;const payload={title:draft.title,brand_profile_id:selectedProfile.id,output_format:'digital',pages:draft.pages.map(p=>({text:p.text,image_url:p.image_url}))};if(savedBookId){await api('/books/'+savedBookId,{method:'PUT',body:JSON.stringify(payload)})}else{const b=await api('/books',{method:'POST',body:JSON.stringify(payload)});savedBookId=b.id||b.book?.id}status('Book saved.',95);return savedBookId}catch(e){status('Save failed: '+e.message,0);return null}}
-async function sendToVideo(){try{if(!savedBookId)await saveBook();if(!savedBookId)throw new Error('Book must be saved before handoff');status('Packaging book for Video Creator…',96);const h=await api('/v2/books/'+savedBookId+'/video-handoff',{method:'POST',body:'{}'});location.href=h.target_url}catch(e){status('Video handoff failed: '+e.message,0)}}
+function updateBookControls(){
+  const blocked=bookBusy||generatingBook;
+  $('saved-book-select').disabled=blocked||booksLoading||$('saved-book-select').options.length<2;
+  $('open-book-btn').disabled=blocked||booksLoading||!$('saved-book-select').value;
+  $('refresh-books-btn').disabled=blocked||booksLoading;
+  $('generate-btn').disabled=blocked;
+  $('save-book-btn').disabled=blocked;
+  $('send-book-btn').disabled=blocked;
+}
+function bookSnapshot(title=$('book-title').value){
+  return {title,pages:(draft?.pages||[]).map(p=>({text:p.text,image_url:p.image_url||null,image_prompt:p.image_prompt||null}))};
+}
+function allowDiscardDraft(){
+  return !draft||JSON.stringify(bookSnapshot())===lastSavedDraft||confirm('Discard unsaved changes to this book?');
+}
+async function loadSavedBooks(preferredId=$('saved-book-select').value){
+  if(booksLoading)return;
+  booksLoading=true;updateBookControls();
+  const picker=$('saved-book-select'),message=$('saved-book-status');
+  try{
+    const books=await api('/books?summary=true');
+    picker.innerHTML='<option value="">Choose a saved book…</option>'+books.map(b=>`<option value="${esc(b.id)}">${esc(b.title||'Untitled Book')}</option>`).join('');
+    picker.value=books.some(b=>b.id===preferredId)?preferredId:'';
+    message.textContent=books.length?'':'No books saved yet.';
+  }catch(e){message.textContent='Could not load saved books: '+e.message;}
+  finally{booksLoading=false;updateBookControls();}
+}
+async function openSavedBook(){
+  const id=$('saved-book-select').value;
+  if(!id||bookBusy||generatingBook||!allowDiscardDraft())return;
+  bookBusy=true;updateBookControls();
+  const message=$('saved-book-status');
+  message.textContent='Opening book…';
+  try{
+    const book=await api('/books/'+encodeURIComponent(id));
+    if(book.id!==id||!Array.isArray(book.pages))throw new Error('Saved book data is incomplete.');
+    const bookTitle=book.title??'Untitled Book';
+    draft={title:bookTitle,pages:book.pages.map(p=>({text:p.text??'',image_prompt:p.image_prompt??'',image_url:p.image_url??null}))};
+    savedBookId=book.id;
+    $('book-title').value=bookTitle;
+    lastSavedDraft=JSON.stringify(bookSnapshot());
+    $('brand-select').value=profiles.some(p=>p.id===book.brand_profile_id)?book.brand_profile_id:'';
+    selectBrand();
+    renderPages();
+    $('book-card').classList.remove('hidden');
+    message.textContent='Book opened.';
+    status('Saved book opened. Edit its pages or send it to Video Creator.',90);
+  }catch(e){message.textContent='Could not open saved book: '+e.message;}
+  finally{bookBusy=false;updateBookControls();}
+}
+async function persistBook(){
+  if(!draft)throw new Error('Generate or open a book first.');
+  const typedTitle=$('book-title').value;
+  const title=savedBookId&&typedTitle===draft.title?draft.title:cleanTitle(typedTitle);
+  const snapshot=bookSnapshot(title);
+  if(savedBookId){
+    await api('/books/'+encodeURIComponent(savedBookId),{method:'PUT',body:JSON.stringify(snapshot)});
+  }else{
+    if(!selectedProfile)throw new Error('Choose a brand first.');
+    const b=await api('/books',{method:'POST',body:JSON.stringify({...snapshot,brand_profile_id:selectedProfile.id,output_format:'digital'})});
+    savedBookId=b.id||b.book?.id;
+    if(!savedBookId)throw new Error('The API did not return a saved book ID.');
+  }
+  draft.title=title;
+  if($('book-title').value===typedTitle)$('book-title').value=title;
+  lastSavedDraft=JSON.stringify(snapshot);
+  await loadSavedBooks(savedBookId);
+  status('Book saved.',95);
+  return savedBookId;
+}
+async function saveBook(){
+  if(bookBusy||generatingBook)return;
+  bookBusy=true;updateBookControls();
+  try{return await persistBook();}
+  catch(e){status('Save failed: '+e.message,0);return null;}
+  finally{bookBusy=false;updateBookControls();}
+}
+async function sendToVideo(){
+  if(bookBusy||generatingBook)return;
+  bookBusy=true;updateBookControls();
+  try{
+    const bookId=await persistBook();
+    if(JSON.stringify(bookSnapshot())!==lastSavedDraft)throw new Error('The draft changed while saving. Send again to include your latest edits.');
+    status('Packaging book for Video Creator…',96);
+    const h=await api('/v2/books/'+encodeURIComponent(bookId)+'/video-handoff',{method:'POST',body:'{}'});
+    location.href=h.target_url;
+  }catch(e){status('Video handoff failed: '+e.message,0);}
+  finally{bookBusy=false;updateBookControls();}
+}
 init();
 </script>
 </body></html>
